@@ -1,0 +1,52 @@
+# Environments
+venv/
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# RL Models & Logs
+models/
+logs/
+current_best_model/
+data/
+
+# LLM Resources & Downloads
+*.onnx
+*.bin
+*.npy
+*.npz
+llm/voices.json
+
+# Personalized Assistant Data
+llm/memory.json
+llm/persona.md
+llm/vision_history/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
