@@ -41,6 +41,7 @@ llm/voices.json
 llm/memory.json
 llm/persona.md
 llm/vision_history/
+training_progress.png
 
 # OS generated files
 .DS_Store

@@ -17,7 +17,12 @@ from PIL import Image, ImageFilter
 # UI Dependencies
 from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit, QLineEdit
 from PyQt6.QtGui import QPixmap, QColor, QFont, QIcon, QImage
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QSize
+from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QPoint, QSize, QMetaObject, Q_ARG, pyqtSlot
+
+try:
+    import tools
+except ImportError:
+    import llm.tools as tools
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 AVATAR_DIR = os.path.join(BASE_DIR, "avatar")
@@ -38,6 +43,7 @@ class LLMThread(QThread):
     """Processes the multimodal prompt, streams/gets response, and speaks it."""
     reply_signal = pyqtSignal(str)
     mood_signal = pyqtSignal(str)
+    tool_signal = pyqtSignal(dict)
     
     def __init__(self, client, messages, memory_data):
         super().__init__()
@@ -71,11 +77,35 @@ class LLMThread(QThread):
             )
             ai_reply = response.choices[0].message.content
             
+            # Extract tool json before speaking
+            tool_call = None
+            match = re.search(r'```json\s*(\{.*?\})\s*```', ai_reply, re.DOTALL)
+            if not match:
+                match = re.search(r'\{.*"TOOL".*?\}', ai_reply, re.DOTALL)
+                
+            if match:
+                try:
+                    tool_call = json.loads(match.group(1) if match.lastindex else match.group(0))
+                    ai_reply = ai_reply.replace(match.group(0), "").replace("```json", "").replace("```", "").strip()
+                except Exception as e:
+                    print(f"Tool parse error: {e}")
+                    
+            if not ai_reply:
+                if tool_call:
+                    ai_reply = "Executing tool..."
+                else:
+                    ai_reply = "(No response from AI)"
+            
             # Emit text to UI
             self.reply_signal.emit(ai_reply)
             
             # Speak it (this is blocking but we are in a thread)
             speak(ai_reply, speed=speed_multiplier)
+            
+            # Signal the tool AFTER speaking so the follow-up LLM response
+            # doesn't race Kokoro trying to write coach_response.wav simultaneously.
+            if tool_call:
+                self.tool_signal.emit(tool_call)
             
         except Exception as e:
             self.reply_signal.emit(f"[Error connecting to AI: {e}]")
@@ -116,19 +146,17 @@ class ProactiveVisionThread(QThread):
                 return
 
             persona = load_persona()
-            system_prompt = (f"{persona}\n\n[SYSTEM DIRECTIVE FOR PROACTIVE PEEKING]\n"
-                             "You are silently watching the user's screen unprompted. "
-                             "Check if the user is playing a game and on a 'You Died' screen, "
-                             "or if they are slacking off (e.g., watching YouTube, browsing Reddit) "
-                             "while their agent is supposed to be training. "
-                             "If you catch them doing something roast-worthy, reply with a 1-sentence snarky roast. "
-                             "IF THEY ARE JUST CODING OR WORKING NORMALLY, or if nothing interesting is happening, "
-                             "reply with EXACTLY 'ALL_GOOD'. Do not say anything else.")
+            system_prompt = (f"{persona}\n\n[SYSTEM DIRECTIVE: PROACTIVE SCREEN CHECK]\n"
+                             "You have silently captured a screenshot of the user's screen without them asking. "
+                             "Scan it. If the user is clearly slacking off - watching videos, browsing social media, playing games unrelated to this project, or otherwise idle - "
+                             "make one dry, pointed remark about it in a single sentence. Plain text, no emojis, TTS-safe. "
+                             "If they are working, coding, or nothing notable is happening, "
+                             "reply with exactly: ALL_GOOD")
             
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": [
-                    {"type": "text", "text": "What is on my screen right now? If I'm slacking or dead in a game, roast me!"},
+                    {"type": "text", "text": "What is currently on my screen?"},
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_img}"}}
                 ]}
             ]
@@ -166,6 +194,10 @@ class CuppaApp(QWidget):
         self.is_asleep = False
         self.bounce_scale = 1.0
         self.bounce_up = True
+        
+        # Concurrency queue
+        self.message_queue = []
+        self.is_llm_running = False
         
         # Transparent, frameless, floating window
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
@@ -356,15 +388,35 @@ class CuppaApp(QWidget):
         else:
             self.chat_display.append("<i style='color:#aaa'>(Heard nothing)</i>")
 
+    @pyqtSlot(str)
     def process_user_input(self, text):
         if not text:
             return
             
-        stop_audio() # Interrupt
         self.idle_seconds = 0
         self.is_asleep = False
         
-        self.chat_display.append(f"<b style='color:#76ff03'>You:</b> {text}")
+        # Only stop audio if the user physically spoke (prevent cutting off her own sim commentary randomly)
+        if not text.startswith("[SYSTEM ALERT:"):
+            stop_audio()
+            
+        self.message_queue.append(text)
+        self._process_next_message()
+
+    def _process_next_message(self):
+        if hasattr(self, 'llm_thread') and self.llm_thread and self.llm_thread.isRunning():
+            return
+            
+        if not self.message_queue:
+            return
+            
+        text = self.message_queue.pop(0)
+        
+        is_system_alert = text.startswith("[SYSTEM ALERT:")
+        
+        if not is_system_alert:
+            self.chat_display.append(f"<b style='color:#76ff03'>You:</b> {text}")
+            
         self.text_input.clear()
         
         # Trigger 'bored' waiting sprite
@@ -379,12 +431,14 @@ class CuppaApp(QWidget):
         
         # Check Vision triggers
         if any(w in user_text_lower for w in ["webcam", "camera", "look at me", "see me"]):
-            self.chat_display.append("<i style='color:#4dd0e1'>[Turning on webcam...]</i>")
+            if not is_system_alert:
+                self.chat_display.append("<i style='color:#4dd0e1'>[Turning on webcam...]</i>")
             QApplication.processEvents()
             base64_img = capture_webcam_base64()
             
         elif any(w in user_text_lower for w in ["look", "screen", "see this", "did you see", "did u see"]):
-            self.chat_display.append("<i style='color:#4dd0e1'>[Taking a screenshot...]</i>")
+            if not is_system_alert:
+                self.chat_display.append("<i style='color:#4dd0e1'>[Taking a screenshot...]</i>")
             QApplication.processEvents()
             base64_img = capture_screen_base64()
 
@@ -396,9 +450,10 @@ class CuppaApp(QWidget):
             ]
             self.latest_messages_payload = {"role": "user", "content": msg_content}
         else:
+            # Revert to 'user' role but keep the [SYSTEM ALERT] prefix so she knows it's an automated update
             self.latest_messages_payload = {"role": "user", "content": text}
             
-        # Add to history (store text-only in rolling history to save context space)
+        # Add to history (store text-only in rolling history)
         self.rolling_history.append({"role": "user", "content": text})
         
         self.trigger_llm()
@@ -413,19 +468,43 @@ class CuppaApp(QWidget):
         
         mood_override = ""
         if patience < 30:
-            mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE FURIOUS AND ANNOYED AT USER. YELL AT HIM AND SPEAK CONCISELY.]\n"
+            mood_override = "[MOOD: Your patience is gone. Be short, curt, and irritable. Cut any pleasantries.]\n"
         elif smugness > 70:
-            mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE EXTREMELY SMUG, CONDESCENDING, AND SUPERIOR.]\n"
+            mood_override = "[MOOD: You are feeling particularly smug right now. Let it show in your word choice without announcing it.]\n"
         elif disappointment > 70:
-            mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE DEEPLY DISAPPOINTED IN USER. HEAVY SIGHS, VERY DRY.]\n"
+            mood_override = "[MOOD: You are genuinely disappointed. Keep responses dry and minimal.]\n"
         elif excitement > 70:
-            mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE ACTUALLY IMPRESSED AND HYPED. BE ENERGETIC!]\n"
+            mood_override = "[MOOD: Something has actually impressed you. Acknowledge it plainly - no overdoing it.]\n"
 
         facts_str = "\n".join([f"- {fact}" for fact in self.memory_data.get("facts", [])])
         short_context = self.memory_data.get("short_term_context", "No recent context.")
         current_time = time.strftime("%I:%M %p")
         
         system_prompt = f"{self.persona}\n\n[SYSTEM CLOCK: It is currently {current_time}]\n\nFacts:\n{facts_str}\n\nShort-Term Memory (Context of current casual discussion):\n{short_context}\n\n{mood_override}"
+        
+        system_prompt += """
+[TOOL CALLING INSTRUCTIONS]
+If the user asks you to perform an action (like checking training status, showing a graph, running a simulation, starting training, or backing up), you MUST output a JSON block at the VERY END of your conversational response.
+Available Tools:
+- get_training_status: Reads the live training stats (win rate, steps, etc). Use if user asks how the training is going.
+- show_training_graph: Opens a fullscreen Matplotlib plot of the current training. Use if user wants to see the static graph/chart.
+- show_live_graph: Opens a live-updating Matplotlib plot that refreshes every 5 seconds. Use if user asks for the live graph.
+- close_training_graph: Closes any open training or live graph windows. Use if user asks to close or hide the graph.
+- run_simulation: Spawns a game window to watch the agent play visually. ARGS: {"difficulty": "medium_hard"} (defaults: easy, medium, medium_hard, pre_hard, hard).
+- start_training: Starts a new training session in a new terminal window. ARGS: {"difficulty": "medium_hard", "timesteps": 5000000}.
+- stop_training: Forcefully stops any running training process natively. Use if user says to stop, halt, or cancel training.
+- backup_model: Creates a timestamped zip backup of the latest trained model.
+
+Format your response exactly like this:
+(Your conversational reply here, 1 to 2 sentences, in plain text.)
+```json
+{"TOOL": "tool_name", "ARGS": {"arg_name": "value"}}
+```
+CRITICAL RULES:
+1. Do NOT wrap the JSON inside a <thought> block. Just append it to the end of your response.
+2. Plain text only. No asterisks, no markdown, no emojis. Decimal numbers use "point" (example: "6 point 8"). Percentages use "percent" (example: "42 percent").
+3. When you receive a TOOL_RESULT from the system, interpret what the data means in 1 to 2 sentences and respond naturally, in character.
+"""
         
         messages = [{"role": "system", "content": system_prompt}]
         messages.extend(self.rolling_history[:-1]) # add history except the very last one we just appended
@@ -434,7 +513,74 @@ class CuppaApp(QWidget):
         # Start Worker
         self.llm_thread = LLMThread(self.client, messages, self.memory_data)
         self.llm_thread.reply_signal.connect(self.on_llm_reply)
+        self.llm_thread.tool_signal.connect(self.on_tool_call)
+        self.llm_thread.finished.connect(self._on_llm_thread_finished)
         self.llm_thread.start()
+        
+    def _on_llm_thread_finished(self):
+        # When Cuppa finishes speaking/generating, let the next queued message trigger
+        if hasattr(self, 'llm_thread') and self.llm_thread is self.sender():
+            self._process_next_message()
+
+    def on_tool_call(self, tool_call):
+        tool_name = tool_call.get("TOOL", "")
+        args = tool_call.get("ARGS", {})
+        
+        if tool_name == "get_training_status":
+            self.set_avatar("coding")
+            result = tools.get_training_status()
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+            self.trigger_llm() # Automatically respond to the new data
+        elif tool_name == "show_training_graph":
+            self.set_avatar("chart")
+            tools.show_training_graph()
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): Graph opened successfully."})
+            self.trigger_llm()
+        elif tool_name == "show_live_graph":
+            self.set_avatar("chart")
+            tools.show_live_graph()
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): Live Graph opened successfully."})
+            self.trigger_llm()
+        elif tool_name == "close_training_graph":
+            self.set_avatar("coding")
+            result = tools.close_training_graph()
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+            self.trigger_llm()
+        elif tool_name == "run_simulation":
+            self.set_avatar("gaming")
+            diff = args.get("difficulty", "medium_hard")
+            
+            # Create a thread-safe callback to let Cuppa narrate the live game results
+            def sim_callback(result_text):
+                # We must marshal this back to the main UI thread
+                if "Results:" in result_text:
+                    prompt = f"[SYSTEM ALERT: Simulation complete.] {result_text}"
+                else:
+                    prompt = f"[SYSTEM ALERT: Episode finished.] {result_text}"
+                    
+                QMetaObject.invokeMethod(self, "process_user_input", 
+                                       Qt.ConnectionType.QueuedConnection, 
+                                       Q_ARG(str, prompt))
+                
+            tools.run_simulation(difficulty=diff, callback=sim_callback)
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): Simulation started successfully on {diff}. I am now watching it play..."})
+        elif tool_name == "start_training":
+            self.set_avatar("coding")
+            diff = args.get("difficulty", "medium_hard")
+            steps = args.get("timesteps", 5000000)
+            result = tools.start_training(difficulty=diff, timesteps=steps)
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+            self.trigger_llm()
+        elif tool_name == "stop_training":
+            self.set_avatar("coding")
+            result = tools.stop_training()
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+            self.trigger_llm()
+        elif tool_name == "backup_model":
+            self.set_avatar("coding")
+            result = tools.backup_model()
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+            self.trigger_llm()
 
     def queue_memory_update(self, recent_history):
         """Serialize memory updates to avoid overlapping threads racing on the same dict/file."""
@@ -516,8 +662,8 @@ class CuppaApp(QWidget):
                 self.is_asleep = False
                 self.update_avatar_for_mood()
                 # Simulate a user message to trigger her spontaneously
-                self.rolling_history.append({"role": "user", "content": "(The user has been completely silent and inactive for a long time. Say something unprompted to wake them up or roast their inactivity.)"})
-                self.latest_messages_payload = {"role": "user", "content": "(The user has been completely silent and inactive for a long time. Say something unprompted to wake them up or roast their inactivity.)"}
+                self.rolling_history.append({"role": "user", "content": "[SYSTEM: The user has been silent and idle for several minutes. Make a single dry observation about their absence or the current state of the project, unprompted and in character.]"})
+                self.latest_messages_payload = {"role": "user", "content": "[SYSTEM: The user has been silent and idle for several minutes. Make a single dry observation about their absence or the current state of the project, unprompted and in character.]"}
                 self.trigger_llm()
 
     def on_proactive_reply(self, reply_text):

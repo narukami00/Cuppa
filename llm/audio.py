@@ -51,6 +51,9 @@ def listen_and_transcribe():
 
 def speak(text, speed=1.0):
     print("🔊 Synthesizing speech...")
+    # Stop any current playback before writing a new file, to release the file
+    # handle on Windows before Kokoro or Edge-TTS tries to overwrite it.
+    stop_audio()
     
     if kokoro_tts:
         try:
