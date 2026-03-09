@@ -29,6 +29,7 @@ models/
 logs/
 current_best_model/
 data/
+debug/
 
 # LLM Resources & Downloads
 *.onnx

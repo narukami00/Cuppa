@@ -55,7 +55,7 @@ DIFFICULTIES = {
         "description": "6 HP, 225 HP boss, 85% atk speed",
     },
     "pre_hard": {
-        "player_hp": 3,
+        "player_hp": 4,
         "boss_hp": 250,
         "boss_attack_speed_mult": 0.92,
         "boss_attack_rate_mult": 1.1,     # Boss attacks 10% more frequently

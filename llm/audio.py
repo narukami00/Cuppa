@@ -51,10 +51,8 @@ def listen_and_transcribe():
 
 def speak(text, speed=1.0):
     print("🔊 Synthesizing speech...")
-    # Stop any current playback before writing a new file, to release the file
-    # handle on Windows before Kokoro or Edge-TTS tries to overwrite it.
-    stop_audio()
-    
+    # Do NOT auto-stop existing playback here; we want queued, FIFO speech.
+    # User-driven interrupts still call stop_audio() explicitly from the UI.
     if kokoro_tts:
         try:
             output_file = "coach_response.wav"
@@ -78,35 +76,53 @@ def speak(text, speed=1.0):
     asyncio.run(generate_speech())
     play_audio_file(output_file)
 
-audio_thread = None
-
 def play_audio_file(output_file):
-    global audio_thread
-    
-    def _play_and_cleanup():
-        if os.path.exists(output_file):
-            try:
-                if not pygame.mixer.get_init():
-                    pygame.mixer.init()
-                pygame.mixer.music.load(output_file)
-                pygame.mixer.music.play()
-                while pygame.mixer.music.get_busy():
-                    pygame.time.Clock().tick(10)
-            except pygame.error as e:
-                pass
-            finally:
-                try:
-                    pygame.mixer.music.unload()
-                except AttributeError:
-                    pass
-                try:
-                    os.remove(output_file)
-                except OSError:
-                    pass
+    """Play audio to completion before starting the next one.
 
-    stop_audio()
-    audio_thread = threading.Thread(target=_play_and_cleanup, daemon=True)
-    audio_thread.start()
+    This enforces FIFO behavior so Cuppa always finishes her current line
+    before starting the next, unless explicitly interrupted via stop_audio().
+    """
+    if not os.path.exists(output_file):
+        return
+
+    try:
+        if not pygame.mixer.get_init():
+            pygame.mixer.init()
+
+        # If something is already speaking, wait for it to finish instead of cutting it off.
+        # This keeps speech sequential unless stop_audio() is called explicitly (e.g. user talks).
+        try:
+            while pygame.mixer.get_init() and pygame.mixer.music.get_busy():
+                pygame.time.Clock().tick(10)
+        except Exception:
+            # If mixer is in a bad state, try to re-init once.
+            try:
+                pygame.mixer.quit()
+            except Exception:
+                pass
+            try:
+                pygame.mixer.init()
+            except Exception:
+                pass
+
+        pygame.mixer.music.load(output_file)
+        pygame.mixer.music.play()
+        while pygame.mixer.music.get_busy():
+            pygame.time.Clock().tick(10)
+    except pygame.error:
+        # Swallow playback errors to avoid crashing the coach.
+        pass
+    finally:
+        try:
+            pygame.mixer.music.unload()
+        except AttributeError:
+            pass
+        except pygame.error:
+            pass
+        try:
+            os.remove(output_file)
+        except OSError:
+            pass
 
 def stop_audio():
     """Immediately stops playback if any is happening, allowing the user to interrupt."""

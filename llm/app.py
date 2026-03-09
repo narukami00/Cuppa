@@ -6,6 +6,7 @@ import pygame
 import random
 import time
 import re
+import traceback
 
 # ML Dependencies MUST be imported before PyQt6 on Windows to prevent WinError 1114 DLL initialization clashes
 from openai import OpenAI
@@ -45,12 +46,327 @@ class LLMThread(QThread):
     mood_signal = pyqtSignal(str)
     tool_signal = pyqtSignal(dict)
     
-    def __init__(self, client, messages, memory_data):
+    def __init__(self, client, messages, memory_data, allow_tool_planner=True):
         super().__init__()
         self.client = client
         self.messages = messages
         self.memory_data = memory_data
-        
+        self.allow_tool_planner = allow_tool_planner
+
+    @staticmethod
+    def _extract_balanced_json_with_tool(text):
+        """Find and parse the first balanced JSON object containing a TOOL key."""
+        for start_idx, char in enumerate(text):
+            if char != "{":
+                continue
+
+            depth = 0
+            in_string = False
+            escaped = False
+
+            for end_idx in range(start_idx, len(text)):
+                ch = text[end_idx]
+
+                if in_string:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == '"':
+                        in_string = False
+                    continue
+
+                if ch == '"':
+                    in_string = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        candidate = text[start_idx : end_idx + 1]
+                        if '"TOOL"' not in candidate:
+                            break
+                        try:
+                            parsed = json.loads(candidate)
+                            if isinstance(parsed, dict) and "TOOL" in parsed:
+                                return parsed, (start_idx, end_idx + 1)
+                        except Exception:
+                            break
+        return None, None
+
+    @classmethod
+    def _extract_tool_call(cls, text):
+        # Prefer fenced JSON blocks first.
+        fenced_matches = list(re.finditer(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text, re.IGNORECASE))
+        for m in fenced_matches:
+            try:
+                parsed = json.loads(m.group(1))
+                if isinstance(parsed, dict) and "TOOL" in parsed:
+                    return parsed, m.span()
+            except Exception:
+                continue
+
+        # Fallback to scanning for a balanced JSON object in plain text.
+        return cls._extract_balanced_json_with_tool(text)
+
+    @staticmethod
+    def _latest_user_text_from_messages(messages):
+        for msg in reversed(messages):
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                parts = []
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        parts.append(str(item.get("text", "")))
+                return " ".join([p for p in parts if p]).strip()
+            return str(content).strip()
+        return ""
+
+    @staticmethod
+    def _dedupe_sentences(text: str) -> str:
+        """Remove verbatim duplicate sentences within a single reply.
+
+        The model sometimes repeats the exact same line twice in one response.
+        This normalizes the reply by keeping only the first occurrence of each
+        sentence, preserving order.
+        """
+        if not text:
+            return text
+
+        # Rough sentence split on periods; we keep the delimiter in reconstruction.
+        parts = [p.strip() for p in text.split(".") if p.strip()]
+        seen = set()
+        kept = []
+        for p in parts:
+            key = p.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(p)
+
+        if not kept:
+            return text
+
+        normalized = ". ".join(kept)
+        # Ensure we end with a period to keep TTS happy.
+        if not normalized.endswith("."):
+            normalized += "."
+        return normalized
+
+    def _plan_tool_call(self):
+        """Deterministic planner pass: always returns JSON with TOOL/ARGS."""
+        user_text = self._latest_user_text_from_messages(self.messages)
+        planner_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict action planner.\n"
+                    "Decide whether the user's latest message requires a tool call.\n"
+                    "Return ONLY one JSON object and nothing else.\n"
+                    "Schema: {\"TOOL\":\"name_or_none\",\"ARGS\":{...}}\n\n"
+                    "Allowed TOOL values:\n"
+                    "- none\n"
+                    "- get_training_status\n"
+                    "- show_training_graph\n"
+                    "- show_live_graph\n"
+                    "- close_training_graph\n"
+                    "- run_simulation\n"
+                    "- start_training\n"
+                    "- stop_training\n"
+                    "- backup_model\n\n"
+                    "Rules:\n"
+                    "- If user asks to see/show/open graph/chart -> show_training_graph\n"
+                    "- If user asks for live graph -> show_live_graph\n"
+                    "- If user asks to close graph -> close_training_graph\n"
+                    "- If user asks for status/progress/win rate/timesteps -> get_training_status\n"
+                    "- If user asks to run/watch/play simulation -> run_simulation\n"
+                    "- If user asks to start/resume training -> start_training\n"
+                    "- If user asks to stop/halt/cancel training -> stop_training\n"
+                    "- If user asks backup/save model -> backup_model\n"
+                    "- Otherwise TOOL must be none with empty ARGS."
+                ),
+            },
+            {"role": "user", "content": user_text},
+        ]
+
+        response = self.client.chat.completions.create(
+            model="qwen/qwen3-vl-8b",
+            messages=planner_messages,
+            temperature=0.0,
+        )
+        planner_raw = str(response.choices[0].message.content)
+        print(f"[TOOL PLANNER] Raw planner reply={planner_raw!r}")
+
+        tool_call, _ = self._extract_tool_call(planner_raw)
+        if not tool_call:
+            try:
+                parsed = json.loads(planner_raw.strip())
+                if isinstance(parsed, dict) and "TOOL" in parsed:
+                    tool_call = parsed
+            except Exception:
+                pass
+
+        if not isinstance(tool_call, dict):
+            print("[TOOL PLANNER] Failed to parse planner JSON. Defaulting to none.")
+            return None
+
+        tool_name = str(tool_call.get("TOOL", "")).strip()
+        args = tool_call.get("ARGS", {})
+        if not isinstance(args, dict):
+            args = {}
+        if tool_name.lower() == "none" or not tool_name:
+            print("[TOOL PLANNER] Planner returned none.")
+            return None
+
+        normalized = {"TOOL": tool_name, "ARGS": args}
+        print(f"[TOOL PLANNER] Parsed planner tool call: {normalized}")
+        return normalized
+
+
+    @staticmethod
+    def _latest_tool_result(messages):
+        """Return (tool_name, result_text) for the most recent TOOL_RESULT system message."""
+        for msg in reversed(messages):
+            if msg.get("role") != "system":
+                continue
+            content = str(msg.get("content", "")).strip()
+            if not content.startswith("TOOL_RESULT ("):
+                continue
+            # Example: TOOL_RESULT (show_training_graph): Training graph opened in a new window.
+            try:
+                tool_name = content.split("TOOL_RESULT (", 1)[1].split("):", 1)[0].strip()
+                result = content.split("):", 1)[1].strip()
+            except Exception:
+                return "action", content
+            return tool_name, result
+        return None, None
+
+    @staticmethod
+    def _summarize_training_status(result: str) -> str | None:
+        """Parse the raw get_training_status string into a short, sarcastic summary."""
+        if not result:
+            return None
+
+        # Expected pattern from tools.get_training_status():
+        # "Training Status: 123,456 timesteps. Latest Reward: 1.2. Win Rate: 6.8% (10W / 130L). ..."
+        m = re.search(
+            r"Training Status:\s*([\d,]+)\s+timesteps\.\s*Latest Reward:\s*([\-0-9\.]+)\.\s*Win Rate:\s*([0-9\.]+)%\s*\((\d+)W\s*/\s*(\d+)L\)",
+            result,
+        )
+        if not m:
+            return None
+
+        timesteps_str, reward_str, win_str, wins_str, losses_str = m.groups()
+
+        def _tts_int(n: int) -> str:
+            """Format integers in a TTS-safe, spoken-friendly way."""
+            try:
+                value = int(n)
+            except Exception:
+                return str(n)
+
+            # Avoid commas; prefer simple "thousand" phrasing for large round numbers.
+            if value >= 1000 and value % 1000 == 0:
+                thousands = value // 1000
+                return f"{thousands} thousand"
+            return str(value)
+
+        def _tts_float(x: float) -> str:
+            """Format decimals as '6 point 8', no symbols."""
+            try:
+                v = float(x)
+            except Exception:
+                return str(x)
+            # One decimal place is plenty for spoken feedback.
+            s = f"{v:.1f}"
+            if "." in s:
+                whole, frac = s.split(".", 1)
+                frac = frac.rstrip("0")
+                if frac:
+                    return f"{int(whole)} point {int(frac)}"
+                return str(int(whole))
+            return s
+
+        try:
+            timesteps_val = int(timesteps_str.replace(",", ""))
+            reward_val = float(reward_str)
+            win_rate_val = float(win_str)
+            wins_val = int(wins_str)
+            losses_val = int(losses_str)
+        except Exception:
+            # If parsing fails midway, still try to produce something readable.
+            timesteps_val = timesteps_str
+            reward_val = reward_str
+            win_rate_val = win_str
+            wins_val = wins_str
+            losses_val = losses_str
+
+        # Tone: dry coach, one sentence, TTS-safe.
+        if isinstance(win_rate_val, (int, float)) and win_rate_val < 5:
+            tail = "You are still miles away from that 70 percent target."
+        elif isinstance(win_rate_val, (int, float)) and win_rate_val < 20:
+            tail = "It is progress, but nowhere near a reliable boss killer yet."
+        else:
+            tail = "Now it is finally starting to look like a real agent."
+
+        # TTS-safe spoken values.
+        timesteps_spoken = _tts_int(timesteps_val)
+        reward_spoken = _tts_float(reward_val) if isinstance(reward_val, (int, float, float)) else str(reward_val)
+        win_rate_spoken = _tts_float(win_rate_val) if isinstance(win_rate_val, (int, float, float)) else str(win_rate_val)
+        wins_spoken = _tts_int(wins_val)
+        losses_spoken = _tts_int(losses_val)
+
+        return (
+            f"Done. After {timesteps_spoken} timesteps you are averaging {reward_spoken} reward "
+            f"with a {win_rate_spoken} percent win rate, {wins_spoken} wins and {losses_spoken} losses. {tail}"
+        )
+
+    @classmethod
+    def _fallback_followup_from_tool_result(cls, messages):
+        """Build a safe follow-up sentence if the model returns an empty reply."""
+        tool_name, result = cls._latest_tool_result(messages)
+
+        if not tool_name:
+            return "Done."
+
+        if not result:
+            return "Done."
+
+        # Special handling for training status: turn the raw string into a short, sarcastic summary.
+        if tool_name == "get_training_status":
+            summary = cls._summarize_training_status(result)
+            if summary:
+                return summary
+
+        # Generic fallback: keep it concise and TTS-safe.
+        if result.endswith("."):
+            return f"Done. {result}"
+        return f"Done. {result}."
+
+    @staticmethod
+    def _tool_ack_phrase(tool_name: str) -> str:
+        """Deterministic first-line acknowledgement when a tool is about to run."""
+        name = (tool_name or "").lower()
+        if name == "get_training_status":
+            return "Let me pull the latest training stats."
+        if name == "show_training_graph":
+            return "Hang on, I'll pull up the training graph."
+        if name == "show_live_graph":
+            return "Let me bring up the live training graph."
+        if name == "close_training_graph":
+            return "Fine, I'll close the graph window."
+        if name == "run_simulation":
+            return "Let me boot up a fresh simulation run."
+        if name == "start_training":
+            return "Alright, I'll spin up a new training run."
+        if name == "stop_training":
+            return "Okay, I'll kill the current training process."
+        if name == "backup_model":
+            return "Let me back up the latest model so you don't nuke it by accident."
+        return "On it."
+
     def run(self):
         try:
             # Check mood before generating to set speed
@@ -59,7 +375,7 @@ class LLMThread(QThread):
             smugness = emotions.get("smugness", 0)
             disappointment = emotions.get("disappointment", 0)
             excitement = emotions.get("excitement", 0)
-            
+
             speed_multiplier = 1.0
             if patience < 30:
                 speed_multiplier = 1.3
@@ -69,45 +385,131 @@ class LLMThread(QThread):
                 speed_multiplier = 1.2
             elif emotions.get("mood") == "angry":
                 speed_multiplier = 1.2
-                
+
+            # Deterministic tool planner pass (independent of persona style drift)
+            tool_call = self._plan_tool_call() if self.allow_tool_planner else None
+            if not self.allow_tool_planner:
+                print("[TOOL PLANNER] Skipped for follow-up response.")
+
+            chat_messages = list(self.messages)
+            if tool_call and self.allow_tool_planner:
+                chat_messages.append(
+                    {
+                        "role": "system",
+                        "content": (
+                            "[EXECUTION PHASE] A tool has just been selected for execution. "
+                            "Reply with one short sentence acknowledging you are doing it now. "
+                            "Do NOT claim completion, do NOT report stats, do NOT invent outcomes yet."
+                        ),
+                    }
+                )
+
             response = self.client.chat.completions.create(
-                model="qwen/qwen3-vl-8b", 
-                messages=self.messages,
-                temperature=0.8,
+                model="qwen/qwen3-vl-8b",
+                messages=chat_messages,
+                temperature=0.2,
             )
             ai_reply = response.choices[0].message.content
-            
-            # Extract tool json before speaking
-            tool_call = None
-            match = re.search(r'```json\s*(\{.*?\})\s*```', ai_reply, re.DOTALL)
-            if not match:
-                match = re.search(r'\{.*"TOOL".*?\}', ai_reply, re.DOTALL)
-                
-            if match:
+            raw_reply = str(ai_reply or "")
+            print(f"[TOOL DISPATCH] Raw model reply len={len(raw_reply)}")
+            print(f"[TOOL DISPATCH] Raw model reply content={raw_reply!r}")
+
+            # Follow-up turns sometimes return empty content. Retry once with a stricter prompt.
+            if not raw_reply.strip() and not self.allow_tool_planner:
                 try:
-                    tool_call = json.loads(match.group(1) if match.lastindex else match.group(0))
-                    ai_reply = ai_reply.replace(match.group(0), "").replace("```json", "").replace("```", "").strip()
+                    retry_messages = list(chat_messages)
+                    retry_messages.append(
+                        {
+                            "role": "system",
+                            "content": (
+                                "Your previous reply was empty. "
+                                "Reply now with exactly one concise sentence grounded in the latest TOOL_RESULT. "
+                                "No empty output."
+                            ),
+                        }
+                    )
+                    retry = self.client.chat.completions.create(
+                        model="qwen/qwen3-vl-8b",
+                        messages=retry_messages,
+                        temperature=0.0,
+                    )
+                    ai_reply = retry.choices[0].message.content
+                    raw_reply = str(ai_reply or "")
+                    print(f"[TOOL DISPATCH] Retry follow-up reply len={len(raw_reply)}")
+                    print(f"[TOOL DISPATCH] Retry follow-up reply content={raw_reply!r}")
+                except Exception as retry_err:
+                    print(f"[TOOL DISPATCH] Retry follow-up failed: {retry_err}")
+
+            # Optional backward compatibility: if main reply still includes tool JSON, strip it.
+            extracted_tool_call, span = self._extract_tool_call(ai_reply)
+            if extracted_tool_call and span:
+                try:
+                    start, end = span
+                    ai_reply = (ai_reply[:start] + ai_reply[end:]).replace("```json", "").replace("```", "").strip()
+                    print(f"[TOOL DISPATCH] Parsed tool JSON from chat reply: {extracted_tool_call}")
+                    if not tool_call:
+                        tool_call = extracted_tool_call
                 except Exception as e:
                     print(f"Tool parse error: {e}")
-                    
+            else:
+                preview = str(ai_reply).replace("\n", " ")[:260]
+                print(f"[TOOL DISPATCH] No tool JSON found. model_reply_preview={preview!r}")
+                try:
+                    debug_dir = os.path.join(BASE_DIR, "debug")
+                    os.makedirs(debug_dir, exist_ok=True)
+                    debug_log_path = os.path.join(debug_dir, "tool_dispatch_no_json.log")
+                    with open(debug_log_path, "a", encoding="utf-8") as debug_file:
+                        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                        debug_file.write(f"[{ts}] NO_JSON_REPLY len={len(raw_reply)}\n{raw_reply}\n---\n")
+                    print(f"[TOOL DISPATCH] Full no-JSON reply appended to {debug_log_path}")
+                except Exception as log_err:
+                    print(f"[TOOL DISPATCH] Failed to write no-JSON debug log: {log_err}")
+
+            # Normalize reply text.
+            ai_reply = str(ai_reply or "").strip()
+
+            # If this is a follow-up to a tool result, prefer a deterministic summary over whatever
+            # the model babbles, so you always get a clear, on-tone report.
+            if not self.allow_tool_planner:
+                tool_name, result = self._latest_tool_result(self.messages)
+                if tool_name == "get_training_status" and result:
+                    summary = self._summarize_training_status(result)
+                    if summary:
+                        ai_reply = summary
+
+            # Handle empty replies (after any tool-specific overrides above).
             if not ai_reply:
                 if tool_call:
                     ai_reply = "Executing tool..."
+                elif not self.allow_tool_planner:
+                    ai_reply = self._fallback_followup_from_tool_result(self.messages)
+                    print(f"[TOOL DISPATCH] Used fallback follow-up reply: {ai_reply!r}")
                 else:
                     ai_reply = "(No response from AI)"
-            
+
+            # Clean up obvious intra-reply repetition.
+            ai_reply = self._dedupe_sentences(ai_reply)
+
+            # If a tool was selected on this turn, clamp the first reply to a fixed,
+            # TTS-safe acknowledgement so it doesn't hallucinate results before the tool runs.
+            if tool_call and self.allow_tool_planner:
+                ai_reply = self._tool_ack_phrase(tool_call.get("TOOL"))
+
             # Emit text to UI
             self.reply_signal.emit(ai_reply)
-            
+
             # Speak it (this is blocking but we are in a thread)
-            speak(ai_reply, speed=speed_multiplier)
-            
+            if ai_reply:
+                speak(ai_reply, speed=speed_multiplier)
+
             # Signal the tool AFTER speaking so the follow-up LLM response
             # doesn't race Kokoro trying to write coach_response.wav simultaneously.
             if tool_call:
                 self.tool_signal.emit(tool_call)
-            
+
         except Exception as e:
+            print(f"[LLMThread] Fatal error: {e}")
+            print(traceback.format_exc())
             self.reply_signal.emit(f"[Error connecting to AI: {e}]")
 
 class MemoryUpdateThread(QThread):
@@ -456,9 +858,11 @@ class CuppaApp(QWidget):
         # Add to history (store text-only in rolling history)
         self.rolling_history.append({"role": "user", "content": text})
         
-        self.trigger_llm()
+        # Decide whether this turn should be allowed to trigger tools, based on the raw text.
+        allow_tools = self._should_enable_tool_planner(text)
+        self.trigger_llm(allow_tool_planner=allow_tools)
 
-    def trigger_llm(self):
+    def trigger_llm(self, allow_tool_planner=True, use_latest_user_payload=True):
         # Build prompt
         emotions = self.memory_data.get("emotions", {})
         patience = emotions.get("patience", 100)
@@ -480,38 +884,26 @@ class CuppaApp(QWidget):
         short_context = self.memory_data.get("short_term_context", "No recent context.")
         current_time = time.strftime("%I:%M %p")
         
-        system_prompt = f"{self.persona}\n\n[SYSTEM CLOCK: It is currently {current_time}]\n\nFacts:\n{facts_str}\n\nShort-Term Memory (Context of current casual discussion):\n{short_context}\n\n{mood_override}"
-        
+        system_prompt = f"{self.persona}\n\n[SYSTEM CLOCK: It is currently {current_time}]\n\nFacts:\n{facts_str}\n\nShort-Term Memory (Context of discussion):\n{short_context}\n\n{mood_override}\n"
         system_prompt += """
-[TOOL CALLING INSTRUCTIONS]
-If the user asks you to perform an action (like checking training status, showing a graph, running a simulation, starting training, or backing up), you MUST output a JSON block at the VERY END of your conversational response.
-Available Tools:
-- get_training_status: Reads the live training stats (win rate, steps, etc). Use if user asks how the training is going.
-- show_training_graph: Opens a fullscreen Matplotlib plot of the current training. Use if user wants to see the static graph/chart.
-- show_live_graph: Opens a live-updating Matplotlib plot that refreshes every 5 seconds. Use if user asks for the live graph.
-- close_training_graph: Closes any open training or live graph windows. Use if user asks to close or hide the graph.
-- run_simulation: Spawns a game window to watch the agent play visually. ARGS: {"difficulty": "medium_hard"} (defaults: easy, medium, medium_hard, pre_hard, hard).
-- start_training: Starts a new training session in a new terminal window. ARGS: {"difficulty": "medium_hard", "timesteps": 5000000}.
-- stop_training: Forcefully stops any running training process natively. Use if user says to stop, halt, or cancel training.
-- backup_model: Creates a timestamped zip backup of the latest trained model.
-
-Format your response exactly like this:
-(Your conversational reply here, 1 to 2 sentences, in plain text.)
-```json
-{"TOOL": "tool_name", "ARGS": {"arg_name": "value"}}
-```
-CRITICAL RULES:
-1. Do NOT wrap the JSON inside a <thought> block. Just append it to the end of your response.
-2. Plain text only. No asterisks, no markdown, no emojis. Decimal numbers use "point" (example: "6 point 8"). Percentages use "percent" (example: "42 percent").
-3. When you receive a TOOL_RESULT from the system, interpret what the data means in 1 to 2 sentences and respond naturally, in character.
+[TOOLING NOTE]
+Tool execution is handled by a separate planner. Do not output JSON tool blocks in your reply.
+If an action is being handled, just acknowledge it naturally in character.
 """
+        if not use_latest_user_payload:
+            system_prompt += "\n[FOLLOW-UP MODE]\nYou are replying after a completed tool action. Use one concise sentence, ground it in the latest TOOL_RESULT, and do not repeat prior wording verbatim.\n"
         
         messages = [{"role": "system", "content": system_prompt}]
-        messages.extend(self.rolling_history[:-1]) # add history except the very last one we just appended
-        messages.append(self.latest_messages_payload) # Add the latest (potentially multimodal) message
+        if use_latest_user_payload and self.rolling_history and self.rolling_history[-1].get("role") == "user":
+            # Replace the final user text-only history item with the multimodal/latest payload.
+            messages.extend(self.rolling_history[:-1])
+            messages.append(self.latest_messages_payload)
+        else:
+            # For TOOL_RESULT follow-ups, include full rolling history as-is.
+            messages.extend(self.rolling_history)
         
         # Start Worker
-        self.llm_thread = LLMThread(self.client, messages, self.memory_data)
+        self.llm_thread = LLMThread(self.client, messages, self.memory_data, allow_tool_planner=allow_tool_planner)
         self.llm_thread.reply_signal.connect(self.on_llm_reply)
         self.llm_thread.tool_signal.connect(self.on_tool_call)
         self.llm_thread.finished.connect(self._on_llm_thread_finished)
@@ -522,65 +914,154 @@ CRITICAL RULES:
         if hasattr(self, 'llm_thread') and self.llm_thread is self.sender():
             self._process_next_message()
 
+    def _debug_tool_event(self, event, **fields):
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        details = " | ".join(f"{k}={fields[k]}" for k in sorted(fields))
+        if details:
+            print(f"[TOOL DISPATCH {ts}] {event} | {details}")
+        else:
+            print(f"[TOOL DISPATCH {ts}] {event}")
+
+    def _should_enable_tool_planner(self, text: str) -> bool:
+        """Heuristic gate: only enable the tool planner when the user is clearly asking
+        for an action, not just chatting about training in general.
+
+        This prevents casual conversation like 'I started pre_hard, it’s getting crushed'
+        from repeatedly spamming get_training_status.
+        """
+        t = (text or "").lower()
+
+        # System alerts and internal prompts should not trigger tools by default;
+        # they generally describe events rather than request actions.
+        if t.startswith("[system alert:"):
+            return False
+
+        # Strong action phrases that clearly map to tools.
+        action_keywords = [
+            "show graph",
+            "show the graph"
+            "open graph",
+            "open the graph",
+            "training graph",
+            "live graph",
+            "graph window",
+            "close graph",
+            "close the graph",
+            "status",
+            "stats",
+            "training progress",
+            "how is training going",
+            "how's training going",
+            "what's the current training",
+            "what is the current training",
+            "backup model",
+            "save the model",
+            "save model",
+            "start training",
+            "stop training",
+            "run a simulation",
+            "run simulation",
+            "play a simulation",
+            "play the simulation",
+            "watch a simulation",
+        ]
+
+        if any(k in t for k in action_keywords):
+            return True
+
+        # If the user explicitly says "show" or "open" with "graph" or "chart" in a question,
+        # treat it as a graph request.
+        if "?" in t and ("show" in t or "open" in t):
+            if "graph" in t or "chart" in t:
+                return True
+
+        # Otherwise, default to pure conversation (no tools).
+        return False
+
     def on_tool_call(self, tool_call):
         tool_name = tool_call.get("TOOL", "")
         args = tool_call.get("ARGS", {})
-        
-        if tool_name == "get_training_status":
-            self.set_avatar("coding")
-            result = tools.get_training_status()
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
-            self.trigger_llm() # Automatically respond to the new data
-        elif tool_name == "show_training_graph":
-            self.set_avatar("chart")
-            tools.show_training_graph()
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): Graph opened successfully."})
-            self.trigger_llm()
-        elif tool_name == "show_live_graph":
-            self.set_avatar("chart")
-            tools.show_live_graph()
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): Live Graph opened successfully."})
-            self.trigger_llm()
-        elif tool_name == "close_training_graph":
-            self.set_avatar("coding")
-            result = tools.close_training_graph()
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
-            self.trigger_llm()
-        elif tool_name == "run_simulation":
-            self.set_avatar("gaming")
-            diff = args.get("difficulty", "medium_hard")
-            
-            # Create a thread-safe callback to let Cuppa narrate the live game results
-            def sim_callback(result_text):
-                # We must marshal this back to the main UI thread
-                if "Results:" in result_text:
-                    prompt = f"[SYSTEM ALERT: Simulation complete.] {result_text}"
-                else:
-                    prompt = f"[SYSTEM ALERT: Episode finished.] {result_text}"
-                    
-                QMetaObject.invokeMethod(self, "process_user_input", 
-                                       Qt.ConnectionType.QueuedConnection, 
-                                       Q_ARG(str, prompt))
-                
-            tools.run_simulation(difficulty=diff, callback=sim_callback)
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): Simulation started successfully on {diff}. I am now watching it play..."})
-        elif tool_name == "start_training":
-            self.set_avatar("coding")
-            diff = args.get("difficulty", "medium_hard")
-            steps = args.get("timesteps", 5000000)
-            result = tools.start_training(difficulty=diff, timesteps=steps)
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
-            self.trigger_llm()
-        elif tool_name == "stop_training":
-            self.set_avatar("coding")
-            result = tools.stop_training()
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
-            self.trigger_llm()
-        elif tool_name == "backup_model":
-            self.set_avatar("coding")
-            result = tools.backup_model()
-            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
-            self.trigger_llm()
+        self._debug_tool_event("received", raw=repr(tool_call), tool=tool_name)
+
+        try:
+            if not isinstance(args, dict):
+                self._debug_tool_event("invalid_args_type", tool=tool_name, args_type=type(args).__name__)
+                args = {}
+
+            if tool_name == "get_training_status":
+                self.set_avatar("coding")
+                result = tools.get_training_status()
+                self._debug_tool_event("tool_completed", tool=tool_name, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False) # Automatically respond to the new data
+            elif tool_name == "show_training_graph":
+                self.set_avatar("chart")
+                result = tools.show_training_graph()
+                self._debug_tool_event("tool_completed", tool=tool_name, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+            elif tool_name == "show_live_graph":
+                self.set_avatar("chart")
+                result = tools.show_live_graph()
+                self._debug_tool_event("tool_completed", tool=tool_name, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+            elif tool_name == "close_training_graph":
+                self.set_avatar("coding")
+                result = tools.close_training_graph()
+                self._debug_tool_event("tool_completed", tool=tool_name, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+            elif tool_name == "run_simulation":
+                self.set_avatar("gaming")
+                diff = args.get("difficulty", "medium_hard")
+
+                # Create a thread-safe callback to let Cuppa narrate the live game results
+                def sim_callback(result_text):
+                    self._debug_tool_event("run_simulation_callback", payload=repr(result_text))
+                    # We must marshal this back to the main UI thread
+                    if "Results:" in result_text:
+                        prompt = f"[SYSTEM ALERT: Simulation complete.] {result_text}"
+                    else:
+                        prompt = f"[SYSTEM ALERT: Episode finished.] {result_text}"
+
+                    QMetaObject.invokeMethod(self, "process_user_input",
+                                           Qt.ConnectionType.QueuedConnection,
+                                           Q_ARG(str, prompt))
+
+                result = tools.run_simulation(difficulty=diff, callback=sim_callback)
+                self._debug_tool_event("tool_completed", tool=tool_name, difficulty=diff, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+            elif tool_name == "start_training":
+                self.set_avatar("coding")
+                diff = args.get("difficulty", "medium_hard")
+                steps = args.get("timesteps", 5000000)
+                result = tools.start_training(difficulty=diff, timesteps=steps)
+                self._debug_tool_event("tool_completed", tool=tool_name, difficulty=diff, timesteps=steps, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+            elif tool_name == "stop_training":
+                self.set_avatar("coding")
+                result = tools.stop_training()
+                self._debug_tool_event("tool_completed", tool=tool_name, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+            elif tool_name == "backup_model":
+                self.set_avatar("coding")
+                result = tools.backup_model()
+                self._debug_tool_event("tool_completed", tool=tool_name, result=repr(result))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): {result}"})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+            else:
+                self._debug_tool_event("unknown_tool", tool=tool_name, args=repr(args))
+                self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): Unknown tool requested."})
+                self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
+        except Exception as e:
+            self._debug_tool_event("tool_execution_error", tool=tool_name, error=repr(e))
+            print(traceback.format_exc())
+            self.rolling_history.append({"role": "system", "content": f"TOOL_RESULT ({tool_name}): ERROR - {e}"})
+            self.trigger_llm(allow_tool_planner=False, use_latest_user_payload=False)
 
     def queue_memory_update(self, recent_history):
         """Serialize memory updates to avoid overlapping threads racing on the same dict/file."""
@@ -612,13 +1093,25 @@ CRITICAL RULES:
             self.queue_memory_update(pending)
 
     def on_llm_reply(self, reply_text):
-        self.chat_display.append(f"<br><b style='color:#ff5252'>{self.get_assistant_name()}:</b> {reply_text}<br>")
+        # Avoid back-to-back identical assistant messages; if the model repeats itself
+        # verbatim, collapse it into a single, shorter acknowledgement.
+        last_assistant = None
+        for msg in reversed(self.rolling_history):
+            if msg.get("role") == "assistant":
+                last_assistant = str(msg.get("content", "")).strip()
+                break
+
+        normalized_reply = str(reply_text or "").strip()
+        if last_assistant and normalized_reply == last_assistant:
+            normalized_reply = "You already heard that once."
+
+        self.chat_display.append(f"<br><b style='color:#ff5252'>{self.get_assistant_name()}:</b> {normalized_reply}<br>")
         
         # V-ScrollBar to bottom
         scrollbar = self.chat_display.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
         
-        self.rolling_history.append({"role": "assistant", "content": reply_text})
+        self.rolling_history.append({"role": "assistant", "content": normalized_reply})
         if len(self.rolling_history) > 6:
             self.rolling_history = self.rolling_history[-6:]
             
@@ -664,7 +1157,7 @@ CRITICAL RULES:
                 # Simulate a user message to trigger her spontaneously
                 self.rolling_history.append({"role": "user", "content": "[SYSTEM: The user has been silent and idle for several minutes. Make a single dry observation about their absence or the current state of the project, unprompted and in character.]"})
                 self.latest_messages_payload = {"role": "user", "content": "[SYSTEM: The user has been silent and idle for several minutes. Make a single dry observation about their absence or the current state of the project, unprompted and in character.]"}
-                self.trigger_llm()
+                self.trigger_llm(allow_tool_planner=False)
 
     def on_proactive_reply(self, reply_text):
         # Wake up
