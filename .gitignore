@@ -27,7 +27,6 @@ wheels/
 # RL Models & Logs
 models/
 logs/
-current_best_model/
 data/
 debug/
 
@@ -43,6 +42,8 @@ llm/memory.json
 llm/persona.md
 llm/vision_history/
 training_progress.png
+llm/memory/
+test.txt
 
 # OS generated files
 .DS_Store

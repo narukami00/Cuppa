@@ -7,49 +7,17 @@ from openai import OpenAI
 from audio import listen_and_transcribe, speak, stop_audio
 from vision import capture_screen_base64, capture_webcam_base64
 
+from cognition import CognitiveRouter
+
 # File paths
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PERSONA_FILE = os.path.join(BASE_DIR, "persona.md")
-MEMORY_FILE = os.path.join(BASE_DIR, "memory.json")
-MEMORY_UPDATE_LOCK = threading.Lock()
 
+router = CognitiveRouter()
 
 def load_persona():
     with open(PERSONA_FILE, "r", encoding="utf-8") as f:
         return f.read()
-
-
-def load_memory():
-    default_memory = {
-        "facts": [],
-        "history": [],
-        "fact_candidates": {},
-        "emotions": {
-            "patience": 100,
-            "smugness": 0,
-            "disappointment": 0,
-            "excitement": 0,
-            "mood": "neutral",
-        },
-    }
-    if not os.path.exists(MEMORY_FILE):
-        return default_memory
-    with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-        try:
-            data = json.load(f)
-            if "emotions" not in data:
-                data["emotions"] = default_memory["emotions"]
-            if "fact_candidates" not in data or not isinstance(data["fact_candidates"], dict):
-                data["fact_candidates"] = {}
-            return data
-        except json.JSONDecodeError:
-            return default_memory
-
-
-def save_memory(memory_data):
-    with MEMORY_UPDATE_LOCK:
-        with open(MEMORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(memory_data, f, indent=4)
 
 
 def _extract_operations(reply_text):
@@ -297,6 +265,7 @@ def _fallback_short_term_context(recent_conversation):
 
 def update_knowledge_base(client, memory_data, recent_conversation):
     """Uses the LLM to decide if any new facts should be added, updated, or deleted, and manages emotions."""
+    from cognition import MEMORY_UPDATE_LOCK
     with MEMORY_UPDATE_LOCK:
         current_facts = memory_data.setdefault("facts", [])
         current_emotions = memory_data.setdefault(
@@ -346,9 +315,9 @@ def update_knowledge_base(client, memory_data, recent_conversation):
     {conv_text}
 
     Instructions:
-    1. If there is NEW core info (Name, preferences, game state,etc.), user shared a fact or asked to remember something, ADD it to facts.
-       Strong rule: if user says remember/important/fact/never change/store this, ALWAYS emit an ADD unless it already exists.
-    2. If a current fact is outdated or contradicted by the new conversation, UPDATE it.
+    1. If there is NEW core info (Name, preferences, game state, etc.), ADD it to facts. 
+       YOU MUST SPECIFY A CATEGORY: 'agent_lore', 'user_profile', 'assistant_profile', 'explicit_reminders', or 'procedural_strategy'.
+    2. If a current fact is outdated, UPDATE it.
     3. If a current fact is no longer relevant, DELETE it.
     4. Important Context: Rewrite the 'short_term_context' to accurately reflect whatever temporary casual topic or event is currently being discussed. This acts as rolling short-term memory. It will be updated almost every conversation based on the topic.
     5. If the user's behavior warrants an emotional shift (e.g., they repeated themselves, failed again, succeeded, apologized), output a MODIFY_EMOTION action to change a value (0-100) or SET_MOOD action to change the mood string.
@@ -356,10 +325,10 @@ def update_knowledge_base(client, memory_data, recent_conversation):
 
     Respond STRICTLY with a valid JSON array of operations.
     Examples of objects inside the array:
-    {{"action": "ADD", "fact": "User is playing on hard mode"}}
+    {{"action": "ADD", "category": "agent_lore", "fact": "User is playing on hard mode"}}
     {{"action": "UPDATE", "id": 0, "fact": "The user is training an RL agent on hard difficulty."}}
     {{"action": "DELETE", "id": 1}}
-    {{"action": "UPDATE_CONTEXT", "context": "The user just complained the agent died to a potato and is considering changing the reward system."}}
+    {{"action": "UPDATE_CONTEXT", "context": "The user just complained the agent died to a potato."}}
     {{"action": "MODIFY_EMOTION", "emotion": "patience", "value": 80, "reason": "User repeated themselves"}}
     {{"action": "SET_MOOD", "mood": "angry"}}
 
@@ -368,7 +337,7 @@ def update_knowledge_base(client, memory_data, recent_conversation):
 
         try:
             response = client.chat.completions.create(
-                model="qwen/qwen3-vl-8b",
+                model="google/gemma-3-4b",
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.0,
             )
@@ -410,8 +379,14 @@ def update_knowledge_base(client, memory_data, recent_conversation):
 
                 if action == "ADD" and fact_val:
                     fact = str(fact_val).strip()
+                    category = op.get("category")
                     if fact and fact not in current_facts:
-                        current_facts.append(fact)
+                        # Optimization: pass category to router via prefix to avoid 2nd LLM call
+                        if category:
+                            fact_to_add = f"CATEGORY:{category}|||{fact}"
+                            current_facts.append(fact_to_add)
+                        else:
+                            current_facts.append(fact)
                         print(f"\n[Memory ADDED]: {fact}")
                         changes_made = True
                         any_fact_change = True
@@ -505,7 +480,7 @@ def main():
     )
 
     persona = load_persona()
-    memory_data = load_memory()
+    memory_data = router.get_legacy_memory_dict()
 
     # We will only keep a tiny rolling window of history for immediate context context
     rolling_history = memory_data.get("history", [])[-6:]
@@ -540,30 +515,36 @@ def main():
             disappointment = emotions.get("disappointment", 0)
             excitement = emotions.get("excitement", 0)
 
-            mood_override = ""
+            soul_data = router.load_soul()
+            mood_override = soul_data.get("current_override", "")
+            if mood_override:
+                mood_override += "\n"
+
             speed_multiplier = 1.0
 
             if patience < 30:
-                mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE FURIOUS AND ANNOYED AT RAFSAN. YELL AT HIM AND SPEAK VERY CONCISELY.]\n"
                 speed_multiplier = 1.3
             elif smugness > 70:
-                mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE EXTREMELY SMUG, CONDESCENDING, AND SUPERIOR.]\n"
                 speed_multiplier = 0.9
             elif disappointment > 70:
-                mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE DEEPLY DISAPPOINTED IN RAFSAN. HEAVY SIGHS, VERY DRY.]\n"
                 speed_multiplier = 0.9
             elif excitement > 70:
-                mood_override = "[CRITICAL MOOD OVERRIDE: YOU ARE ACTUALLY IMPRESSED AND HYPED. BE ENERGETIC!]\n"
                 speed_multiplier = 1.2
             elif emotions.get("mood") == "angry":
                 speed_multiplier = 1.2
 
             # Build the dynamic system prompt with current facts
-            facts_str = "\n".join([f"- {fact}" for fact in memory_data.get("facts", [])])
-            system_prompt = f"{persona}\n\nHere are the core facts you know about the user and the situation:\n{facts_str}\n\n{mood_override}"
+            facts_str, short_context, relevant_episodes = router.get_context(user_input)
+            system_prompt = f"{persona}\n\nHere are the core facts you know about the user and the situation:\n{facts_str}\n\nShort-Term Memory (Context of discussion):\n{short_context}\n\n"
+            if relevant_episodes:
+                system_prompt += f"Relevant Past Episodes:\n{relevant_episodes}\n\n"
 
             messages = [{"role": "system", "content": system_prompt}]
             messages.extend(rolling_history)
+            
+            # Recency Bias Fix: Inject mood at the very end as a reminder
+            if mood_override:
+                messages.append({"role": "system", "content": f"[FINAL REMINDER: {mood_override}]"})
 
             # Add new user message
             # Check if this should be a multimodal vision request
@@ -613,13 +594,12 @@ def main():
             ai_reply = response.choices[0].message.content
             print(f"\nCoach: {ai_reply}\n")
 
-            speak(ai_reply, speed=speed_multiplier)
-
+            speak(ai_reply, speed=speed_multiplier) # 4. Save and rolling memory
+            rolling_history.append({"role": "user", "content": user_input})
             rolling_history.append({"role": "assistant", "content": ai_reply})
-
-            # Keep rolling history small so the context window doesn't bloat
-            if len(rolling_history) > 6:
-                rolling_history = rolling_history[-6:]
+            if len(rolling_history) > 10:
+                print("\n[System] Chat history approaching limit. Compressing...")
+                rolling_history = router.compress_rolling_history(rolling_history, max_retained=6)
 
             memory_data["history"] = rolling_history
 
@@ -629,7 +609,11 @@ def main():
                 try:
                     updated = update_knowledge_base(client, memory_data, [rolling_history[-2], rolling_history[-1]])
                     if updated:
-                        save_memory(memory_data)
+                        router.save_legacy_memory_dict(memory_data)
+                    
+                    # Also evaluate and set the emotional soul override
+                    context = memory_data.get("short_term_context", "")
+                    router.evaluate_soul(recent_context=context)
                 except Exception as e:
                     pass
 
@@ -637,10 +621,19 @@ def main():
 
         except KeyboardInterrupt:
             print("\nExiting...")
+            # 8.4 Fix: Ensure any background thread finishes
+            for t in threading.enumerate():
+                if t.name == "BackgroundMemoryUpdate" and t.is_alive():
+                    print("[System] Finalizing background memory sync...")
+                    t.join(timeout=3)
             break
         except Exception as e:
             print(f"Error connecting to LM Studio: {e}")
             break
+
+    print("\n[System] Shutting down Coach... compiling episodic journal.")
+    if rolling_history:
+        router.summarize_and_clear_history(rolling_history)
 
 if __name__ == "__main__":
     main()

@@ -12,7 +12,7 @@ import traceback
 from openai import OpenAI
 from audio import listen_and_transcribe, speak, stop_audio
 from vision import capture_screen_base64, capture_webcam_base64
-from chat import load_persona, load_memory, save_memory, update_knowledge_base
+from chat import load_persona, update_knowledge_base, router
 from PIL import Image, ImageFilter
 
 # UI Dependencies
@@ -192,7 +192,7 @@ class LLMThread(QThread):
         ]
 
         response = self.client.chat.completions.create(
-            model="qwen/qwen3-vl-8b",
+            model="google/gemma-3-4b",
             messages=planner_messages,
             temperature=0.0,
         )
@@ -525,10 +525,16 @@ class MemoryUpdateThread(QThread):
             print(f"[Memory Queue] Worker start | recent_history_items={len(self.recent_history)}")
             updated = update_knowledge_base(self.client, self.memory_data, self.recent_history)
             if updated:
-                save_memory(self.memory_data)
-                print("[Memory Queue] Worker saved memory.json")
+                router.save_legacy_memory_dict(self.memory_data)
+                print("[Memory Queue] Worker saved memory through router.")
             else:
                 print("[Memory Queue] Worker had no persistent changes")
+                
+            # Always evaluate the soul override after the history updates
+            context = self.memory_data.get("short_term_context", "")
+            override = router.evaluate_soul(recent_context=context)
+            if override:
+                print(f"[Soul Update] Generated override: {override}")
         except Exception as e:
             print(f"Memory thread crashed: {e}")
 
@@ -572,6 +578,8 @@ class ProactiveVisionThread(QThread):
             
             if "ALL_GOOD" not in ai_reply:
                 self.reply_signal.emit(ai_reply)
+            if "ALL_GOOD" not in ai_reply:
+                self.reply_signal.emit(ai_reply)
         except Exception:
             pass
 
@@ -585,7 +593,7 @@ class CuppaApp(QWidget):
         
         self.client = OpenAI(base_url="http://127.0.0.1:1234/v1", api_key="not-needed")
         self.persona = load_persona()
-        self.memory_data = load_memory()
+        self.memory_data = router.get_legacy_memory_dict()
         self.rolling_history = self.memory_data.get("history", [])[-6:]
         self.memory_thread = None
         self.pending_memory_history = None
@@ -680,6 +688,18 @@ class CuppaApp(QWidget):
         super().resizeEvent(event)
         # Position the bubble top-right of the avatar roughly, higher up
         self.image_bubble.setGeometry(self.width() - 170, 0, 150, 150)
+
+    def closeEvent(self, event):
+        print("\n[System] Shutting down app... compiling episodic journal.")
+        
+        # 8.4 Fix: Wait for any background memory update thread to finish first
+        if hasattr(self, "memory_thread") and self.memory_thread and self.memory_thread.isRunning():
+            print("[System] Waiting for background memory sync to finish...")
+            self.memory_thread.wait(3000) # Wait up to 3 seconds
+
+        if hasattr(self, 'rolling_history') and self.rolling_history:
+            router.summarize_and_clear_history(self.rolling_history)
+        super().closeEvent(event)
 
     def get_assistant_name(self):
         for fact in self.memory_data.get("facts", []):
@@ -828,8 +848,10 @@ class CuppaApp(QWidget):
         base64_img = None
         
         # Check explicit show image triggers
+        image_bubble_triggered = False
         if any(w in user_text_lower for w in ["show me", "show it", "what did you see", "show picture", "show that"]):
             self.show_latest_image_bubble()
+            image_bubble_triggered = True
         
         # Check Vision triggers
         if any(w in user_text_lower for w in ["webcam", "camera", "look at me", "see me"]):
@@ -845,15 +867,18 @@ class CuppaApp(QWidget):
             base64_img = capture_screen_base64()
 
         # Build message payload
+        payload_content = text
+        if image_bubble_triggered:
+            payload_content += "\n\n[SYSTEM NOTE: You have just displayed the requested image in a floating bubble above your head. It is visible to the user right now. Mention it or roast them for needing to see it.]"
+
         if base64_img:
             msg_content = [
-                {"type": "text", "text": text},
+                {"type": "text", "text": payload_content},
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_img}"}}
             ]
             self.latest_messages_payload = {"role": "user", "content": msg_content}
         else:
-            # Revert to 'user' role but keep the [SYSTEM ALERT] prefix so she knows it's an automated update
-            self.latest_messages_payload = {"role": "user", "content": text}
+            self.latest_messages_payload = {"role": "user", "content": payload_content}
             
         # Add to history (store text-only in rolling history)
         self.rolling_history.append({"role": "user", "content": text})
@@ -870,25 +895,34 @@ class CuppaApp(QWidget):
         disappointment = emotions.get("disappointment", 0)
         excitement = emotions.get("excitement", 0)
         
-        mood_override = ""
-        if patience < 30:
-            mood_override = "[MOOD: Your patience is gone. Be short, curt, and irritable. Cut any pleasantries.]\n"
-        elif smugness > 70:
-            mood_override = "[MOOD: You are feeling particularly smug right now. Let it show in your word choice without announcing it.]\n"
-        elif disappointment > 70:
-            mood_override = "[MOOD: You are genuinely disappointed. Keep responses dry and minimal.]\n"
-        elif excitement > 70:
-            mood_override = "[MOOD: Something has actually impressed you. Acknowledge it plainly - no overdoing it.]\n"
+        soul_data = router.load_soul()
+        mood_override = soul_data.get("current_override", "")
+        if mood_override:
+            mood_override += "\n"
 
-        facts_str = "\n".join([f"- {fact}" for fact in self.memory_data.get("facts", [])])
-        short_context = self.memory_data.get("short_term_context", "No recent context.")
-        current_time = time.strftime("%I:%M %p")
+        user_input_for_router = ""
+        if use_latest_user_payload and isinstance(self.latest_messages_payload.get("content"), str):
+            user_input_for_router = self.latest_messages_payload["content"]
+        elif self.rolling_history and self.rolling_history[-1].get("role") == "user":
+            user_input_for_router = self.rolling_history[-1].get("content", "")
+            if isinstance(user_input_for_router, list):
+                text_parts = [c.get("text", "") for c in user_input_for_router if isinstance(c, dict) and c.get("type") == "text"]
+                user_input_for_router = " ".join(text_parts)
+
+        facts_str, short_context, relevant_episodes = router.get_context(str(user_input_for_router))
         
-        system_prompt = f"{self.persona}\n\n[SYSTEM CLOCK: It is currently {current_time}]\n\nFacts:\n{facts_str}\n\nShort-Term Memory (Context of discussion):\n{short_context}\n\n{mood_override}\n"
+        from datetime import datetime
+        current_datetime = datetime.now().strftime("%B %d, %Y, %I:%M %p")
+        
+        system_prompt = f"{self.persona}\n\n[SYSTEM CLOCK: It is currently {current_datetime}]\n\nFacts:\n{facts_str}\n\nShort-Term Memory (Context of discussion):\n{short_context}\n\n"
+        
+        if relevant_episodes:
+            system_prompt += f"Relevant Past Episodes:\n{relevant_episodes}\n\n"
+            
         system_prompt += """
 [TOOLING NOTE]
 Tool execution is handled by a separate planner. Do not output JSON tool blocks in your reply.
-If an action is being handled, just acknowledge it naturally in character.
+Just respond directly via text/voice.
 """
         if not use_latest_user_payload:
             system_prompt += "\n[FOLLOW-UP MODE]\nYou are replying after a completed tool action. Use one concise sentence, ground it in the latest TOOL_RESULT, and do not repeat prior wording verbatim.\n"
@@ -901,6 +935,9 @@ If an action is being handled, just acknowledge it naturally in character.
         else:
             # For TOOL_RESULT follow-ups, include full rolling history as-is.
             messages.extend(self.rolling_history)
+        
+        if mood_override:
+            messages.append({"role": "system", "content": f"[FINAL REMINDER: {mood_override}]"})
         
         # Start Worker
         self.llm_thread = LLMThread(self.client, messages, self.memory_data, allow_tool_planner=allow_tool_planner)
@@ -1112,8 +1149,9 @@ If an action is being handled, just acknowledge it naturally in character.
         scrollbar.setValue(scrollbar.maximum())
         
         self.rolling_history.append({"role": "assistant", "content": normalized_reply})
-        if len(self.rolling_history) > 6:
-            self.rolling_history = self.rolling_history[-6:]
+        if len(self.rolling_history) > 10:
+            print("\n[System] UI history approaching limit. Compressing...")
+            self.rolling_history = router.compress_rolling_history(self.rolling_history, max_retained=6)
             
         self.memory_data["history"] = self.rolling_history
         self.update_avatar_for_mood() # Reverts from bored

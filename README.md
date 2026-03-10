@@ -13,10 +13,10 @@
   - [Observation & Action Space](#observation--action-space)
   - [Reward System](#reward-system)
   - [Curriculum Learning Strategy](#curriculum-learning-strategy)
-- [🗣️ The LLM "Coach" Architecture](#-the-llm-coach-architecture)
-  - [Core Responsibilities](#core-responsibilities)
-  - [Multi-Modal Pipeline](#multi-modal-pipeline)
-  - [Agentic System Control](#agentic-system-control)
+- [🧠 The Cognitive Architecture](#-the-cognitive-architecture)
+  - [1. The Reasoning Engine](#1-the-reasoning-engine-system-2---gemma-3-4b)
+  - [2. The Acting Persona](#2-the-acting-persona-system-1---qwen3-vl-8b)
+  - [3. Distributed Memory System](#3-distributed-memory-system)
 - [⚙️ Tech Stack Summary](#️-tech-stack-summary)
 
 ---
@@ -71,26 +71,33 @@ Directly training an agent to defeat a 300 HP boss with 3 HP is nearly impossibl
 ---
 <div align="center">
   <img src="llm/avatar/avatar_happy.png" alt="Lisa" width="200"/>
-  <p><strong>(Yes, I like Lisa)</strong></p>
+  <p><strong>("Totally not" Lucy)</strong></p>
 </div>
 
-## 🗣️ The LLM "Coach" Architecture
+## 🧠 The Cognitive Architecture
 
-### Core Responsibilities
-Housed in `app.py`, **Cuppa** is an autonomous desktop widget powered entirely by local AI. She appears as a transparent, reactive PyQt6 floating sprite reacting to your commands and the real-time outcome of the ML operations occurring silently over your machine.
+Cuppa operates on a sophisticated **System 1 / System 2 Cognitive Architecture**, mimicking human-like dual-process theory to balance fast acting with deep reasoning.
 
-### Multi-Modal Pipeline
-- **Memory & Personality (`chat.py`)**: Utilizes an asynchronous LLM worker thread to analyze conversations and output rigid JSON operations (`ADD`, `UPDATE`, `DELETE`, `MODIFY_EMOTION`). This forms a persistent state (`memory.json`) mapping the user's name, preferences, and the agent's current "mood."
-- **Vision (`vision.py`)**: Seamless `Pillow` and `OpenCV2` integration. Cuppa can take instantaneous screen grabs or webcam photos to look at your face or inspect your code. She will even randomly wake up from idle tracking to roast you if a screenshot reveals you are watching YouTube instead of coding.
-- **Speech & Audio (`audio.py`)**: 
-  - **STT**: Uses `faster_whisper` (`base.en` via INT8 quantization) for nearly instantaneous offline microphone transcription.
-  - **TTS**: Driven primarily by `kokoro-onnx` for bleeding-edge human-like voice synthesis generated directly on CPU, dynamically altering its generation speed based on her simulated impatience layer.
+### 1. The Reasoning Engine (System 2 - Gemma 3 4B)
+All background cognition, logic, and memory management is offloaded to **Gemma 3 4B**. This "Reasoning Model" handles the heavy lifting:
+- **Deep Cognitive Routing**: Gemma decides which specific fact categories to load based on the current topic.
+- **Episodic Journaling**: Summarizing daily interactions into a timestamped long-term journal.
+- **Soul Evaluation**: Analyzing emotional sliders to generate precise acting directions.
+- **Tool Planning**: Sequencing complex system operations before Qwen even speaks.
 
-### Agentic System Control
-Powered by a deterministic zero-temperature planning pass logic step in the core loop:
-- Cuppa has access to `tools.py`, hooking directly into the Python `subprocess` tree and Windows `wmic`.
-- **Live PyGame Threading**: If the user instructs her to "play a simulation", she boots a subprocess of `play_trained.py`. Results ("WON!", "LOST!") are marshaled via a thread-safe callback directly back into Cuppa's prompt window, allowing her to provide play-by-play commentary of the agent playing in the corner of your screen. 
-- She can parse raw `training_live.csv` metrics on the fly, close/open Matplotlib figures of learning curves, and trigger batch checkpoints.
+### 2. The Acting Persona (System 1 - Qwen3-VL-8B)
+The main conversational interface is handled by **Qwen3-VL-8B**. By offloading logic to Gemma, Qwen's context window stays clean, allowing it to focus 100% on:
+- **Direct Multimodal Synthesis**: Qwen processes high-fidelity visual data (Webcam snaps and screenshots) directly, allowing for immediate, character-driven roasts and observations.
+- **Proactive Visual Awareness**: Periodically monitors the screen to detect "slacking off" (e.g., YouTube, gaming) and initiates roasts independently.
+- **Character Consistency**: Maintaining the deadpan, blunt persona.
+- **TTS Optimization**: Formatting responses specifically for human-like speech synthesis.
+
+### 3. Distributed Memory System
+The legacy `memory.json` has been replaced with a distributed, prioritized memory filesystem:
+- **Semantic Memory (`facts.json`)**: Long-term categorized facts about the user, the agent, and the AI itself.
+- **Episodic Memory (`episodic_journal.json`)**: A compressed, searchable log of every previous session for long-term recall.
+- **Working Memory (`working_memory.json`)**: Current active tasks and goals.
+- **The Soul (`soul.json`)**: Real-time emotional state sliders (Patience, Smugness, Excitement).
 
 ---
 
@@ -100,7 +107,7 @@ Powered by a deterministic zero-temperature planning pass logic step in the core
 | :---------------------- | :-------------------------------------------------------------------------------------------------- |
 | **RL Engine**           | `Stable-Baselines3`, `PyTorch`, `Gymnasium`                                                         |
 | **RL Environment**      | `PyGame`, `NumPy`                                                                                   |
-| **LLM Inference**       | `OpenAI API` (bound to `LM Studio` locally running **Qwen3-VL-8B**)                                 |
+| **LLM Inference**       | `OpenAI API` (LM Studio running **Qwen3-VL-8B** & **Gemma-3-4B**)  |
 | **Desktop Application** | `PyQt6` (Transparent Frameless Widgets)                                                             |
 | **Audio (VAD/STT/TTS)** | `SpeechRecognition`, `faster_whisper`, `kokoro_onnx`, `edge-tts`, `soundfile`                       |
 | **Vision**              | `Pillow` (`ImageGrab`), `OpenCV`                                                                    |
